@@ -143,6 +143,41 @@ def check_inside_brush(lines, msgs, label):
                                 f"({f.group(1)} not in {lo}..{hi}): {l!r}")
     return problems
 
+FLOOR = re.compile(r"travel floor Z([\d.-]+)")
+
+def check_travel_floor(lines, msgs, label, start_z, homed, purge_z):
+    """No XY travel below the floor or the start height (the print is at
+    most that tall), and no lift when already high enough."""
+    floor = next((float(f.group(1)) for m in msgs for f in [FLOOR.search(m)] if f), None)
+    if floor is None:
+        return [f"{label}: no travel floor reported"]
+    if homed:
+        floor = max(floor, start_z)
+    problems = []
+    z = start_z if homed else None
+    wiping = False
+    for l in lines:
+        if l.startswith("KOMB_PURGE"):
+            z = purge_z
+            continue
+        m = MOVE.match(l)
+        if not m:
+            continue
+        zf = re.search(r"\bZ(-?[\d.]+)", m.group(2))
+        has_xy = re.search(r"\b[XY]-?[\d.]", m.group(2))
+        if m.group(1) == "G0" and zf and not has_xy and z is not None and not wiping \
+                and z >= floor - 1e-6 and float(zf.group(1)) > z:
+            problems.append(f"{label}: unnecessary lift from Z{z} in {l!r}")
+        if m.group(1) == "G0" and has_xy and (z is None or z < floor - 1e-6):
+            problems.append(f"{label}: travel at Z{z} below floor {floor}: {l!r}")
+        if m.group(1) == "G1" and has_xy:
+            wiping = True
+        elif m.group(1) == "G0" and has_xy:
+            wiping = False
+        if zf:
+            z = float(zf.group(1))
+    return problems
+
 def combos():
     keys = ["start_opposite_side", "start_adjacent_side", "reverse_enable"]
     for bits in itertools.product([False, True], repeat=3):
@@ -162,18 +197,22 @@ for pattern in (1, 2):
                 uv.update(flags); uv.update(extra)
                 uv["pattern"] = pattern; uv["angle"] = angle
                 uv["verbose_points"] = True
-                label = f"p{pattern} a{angle} {flags} {extra}"
-                total += 1
-                try:
-                    out, msgs = render("komb", uservars=uv, temp=200.0)
-                except Err as e:
-                    fails.append(f"{label}: raised: {e}")
-                    continue
-                except Exception as e:
-                    fails.append(f"{label}: TEMPLATE ERROR {type(e).__name__}: {e}")
-                    continue
-                fails.extend(check_moves(gcode_lines(out), label))
-                fails.extend(check_inside_brush(gcode_lines(out), msgs, label))
+                for start_z in (30.0, 0.2):
+                    label = f"p{pattern} a{angle} {flags} {extra} z{start_z}"
+                    total += 1
+                    try:
+                        out, msgs = render("komb", uservars=uv, temp=200.0,
+                                           pos=(10.0, 20.0, start_z))
+                    except Err as e:
+                        fails.append(f"{label}: raised: {e}")
+                        continue
+                    except Exception as e:
+                        fails.append(f"{label}: TEMPLATE ERROR {type(e).__name__}: {e}")
+                        continue
+                    fails.extend(check_moves(gcode_lines(out), label))
+                    fails.extend(check_inside_brush(gcode_lines(out), msgs, label))
+                    fails.extend(check_travel_floor(gcode_lines(out), msgs, label, start_z,
+                                                    True, float(uv["purge_location_z"])))
 
 print(f"KOMB: {total} combinations rendered, {len(fails)} problems")
 for f in fails[:40]:
@@ -197,12 +236,66 @@ extra_cases = [
     ("zero brush", "komb", dict(uservars={**USER_VARS, "brush_size_x": 0, "brush_size_y": 0})),
     ("p2 single axis", "komb", dict(uservars={**USER_VARS, "pattern": 2, "brush_size_y": 0})),
     ("bad angle", "komb", dict(uservars={**USER_VARS, "angle": 120})),
+    ("bad clearance", "komb", dict(uservars={**USER_VARS, "travel_clearance": -1})),
+    ("park from low Z", "komb_park", dict(uservars=USER_VARS, pos=(1, 1, 0.2))),
+    ("park from high Z", "komb_park", dict(uservars=USER_VARS, pos=(1, 1, 40))),
+    ("park unhomed", "komb_park", dict(uservars=USER_VARS, homed=False)),
+    ("park already at bucket", "komb_park", dict(uservars=USER_VARS, pos=(95, 100, 5))),
+    ("park outside limits", "komb_park", dict(uservars={**USER_VARS, "purge_location_y": 211})),
+    ("park, high bucket", "komb_park",
+     dict(uservars={**USER_VARS, "purge_location_z": 12}, pos=(1, 1, 0.2))),
+    ("purge PETG", "komb_purge",
+     dict(uservars={**USER_VARS, "purge_amount": 8, "purge_speed_by_material": {"PETG": 10}},
+          temp=200.0), {"MATERIAL": "petg"}),
+    ("purge unknown material", "komb_purge",
+     dict(uservars={**USER_VARS, "purge_amount": 8, "purge_speed_by_material": {"PETG": 10}},
+          temp=200.0), {"MATERIAL": "PLA"}),
+    ("komb purge passes params", "komb",
+     dict(uservars={**USER_VARS, "purge_amount": 0}, temp=200.0, pos=(1, 1, 0.2)),
+     {"PURGE_AMOUNT": 12, "MATERIAL": "PETG"}),
 ]
 print()
-for label, macro, kw in extra_cases:
+def check_park(lines, label, start_z, homed, floor, purge_z):
+    """KOMB_PARK: XY travel at max(floor, purge_z) or higher, lift only if needed, end at purge_z."""
+    travel = max(floor, purge_z)
+    problems, z = [], (start_z if homed else None)
+    moves = [MOVE.match(l) for l in lines]
+    for m in filter(None, moves):
+        zf = re.search(r"\bZ(-?[\d.]+)", m.group(2))
+        if re.search(r"\b[XY]-?[\d.]", m.group(2)) and (z is None or z < travel - 1e-6):
+            problems.append(f"{label}: travel at Z{z} below {travel}")
+        if zf and z is not None and z >= travel - 1e-6 and float(zf.group(1)) > z:
+            problems.append(f"{label}: unnecessary lift from Z{z}")
+        if zf:
+            z = float(zf.group(1))
+    if z is None or abs(z - purge_z) > 1e-6:
+        problems.append(f"{label}: ends at Z{z}, not purge Z{purge_z}")
+    return problems
+
+for label, macro, kw, *p in extra_cases:
     try:
-        out, msgs = render(macro, **kw)
+        out, msgs = render(macro, params=p[0] if p else None, **kw)
+        if macro == "komb_park":
+            uv = kw["uservars"]
+            out_lines = gcode_lines(out)
+            floor = float(uv["brush_location_z"]) + float(uv["travel_clearance"])
+            pp = check_park(out_lines, label, kw.get("pos", (10.0, 20.0, 30.0))[2],
+                            kw.get("homed", True), floor, float(uv["purge_location_z"]))
+            if pp:
+                print(f"  {label:28s} PROBLEMS: " + "; ".join(pp))
+        if macro in ("komb_purge", "komb"):
+            for l in gcode_lines(out):
+                if l.startswith("KOMB_PURGE") or l.startswith("G1 E8"):
+                    print(f"  {label:28s} -> {l}")
+            for m in msgs:
+                if "purging" in m:
+                    print(f"  {label:28s} // {m}")
         probs = check_moves(gcode_lines(out), label)
+        if macro == "komb":
+            uv = kw.get("uservars", USER_VARS)
+            probs += check_travel_floor(gcode_lines(out), msgs, label,
+                                        kw.get("pos", (10.0, 20.0, 30.0))[2],
+                                        kw.get("homed", True), float(uv["purge_location_z"]))
         n = len(gcode_lines(out))
         print(f"  {label:28s} OK  ({n} lines)" + ("  PROBLEMS: " + "; ".join(probs) if probs else ""))
     except Err as e:

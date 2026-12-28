@@ -133,13 +133,17 @@ your slicer's *after layer change* custom G-code and add `KOMB_TRIGGER_RESET` to
 `return_to_start` must be enabled or the toolhead will not come back to the print.
 
 Triggering is not suitable for per-object printing, and needs care with bed-mounted brushes on
-bed-slingers — check your clearances. Z-hop applies to the moves to and from the brush, so give
-yourself room with `z_hop_height` (2 mm minimum is strongly recommended).
+bed-slingers — check your clearances. Moves to and from the brush never go below
+`brush_location_z + travel_clearance`: KOMB lifts only when the nozzle is lower than that, always lifts
+out of the bristles after brushing, and travels back no lower than the height it started at.
 
 **Purging.** `KOMB_PURGE` extrudes a measured amount into a purge bucket. Useful before Z-offset
 probing or any measurement where a clean, ooze-free nozzle matters, without wasting a whole purge
 line. Set `purge_amount` above 0 and KOMB will purge before it brushes; or call `KOMB_PURGE` on its
-own. Flow rate is set volumetrically in mm³/s and converted using `filament_diameter`.
+own. Flow rate is set volumetrically in mm³/s and converted using `filament_diameter`; pass
+`MATERIAL=<type>` to `KOMB` or `KOMB_PURGE` to pick a rate from `purge_speed_by_material`.
+`KOMB_PARK` moves to the bucket without purging (e.g. to heat the nozzle there), travelling no lower
+than the brush travel floor and `purge_location_z`.
 
 **Retraction control.** PETG in particular loves to dribble, so retraction is configurable before,
 during and after the sequence. Retraction is only applied when the nozzle is actually hot enough
